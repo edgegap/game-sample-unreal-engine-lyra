@@ -27,6 +27,7 @@ Verified on Edgegap with UE 5.8.4 (2026-11-02):
 | `Config/DefaultGame.Edgegap.ini` | Append to your `Config/DefaultGame.ini`: packages `Config/UserEngine.ini`. |
 | `Config/UserEngine.ini.example` | Template for your local secrets. |
 | `Dockerfile`, `.dockerignore` | Runtime image for the packaged Linux server. |
+| `scripts/edgegap-setup.sh`, `scripts/edgegap-setup.ps1` | Registry push, app version and matchmaker through the Edgegap API. |
 | `matchmaker-config.json` | Edgegap matchmaker with profiles `controlpoint`, `elimination`, `topdown`. |
 
 ### How the plugin works
@@ -75,7 +76,7 @@ In a product of your organization:
 
 ### 4. Local secrets
 
-Copy `Config/UserEngine.ini.example` to `Config/UserEngine.ini` and fill in the *Lyra Client* secret, a 64-hex-character encryption key, and the matchmaker URL and token (step 6). The matchmaker token is safe in game clients: it only creates tickets. The *Lyra Server* secret never goes in a file: it lives on the Edgegap app version.
+Copy `Config/UserEngine.ini.example` to `Config/UserEngine.ini` and fill in the *Lyra Client* secret, a 64-hex-character encryption key, and the matchmaker URL and token that step 6 prints. The matchmaker token is safe in game clients: it only creates tickets. The *Lyra Server* secret never goes in a file: it lives on the Edgegap app version.
 
 ### 5. Build the Linux server
 
@@ -92,18 +93,69 @@ docker run --rm -v lyra-work:/work -v lyra-ddc:/home/ue4/.local/share/UnrealEngi
   -noP4 -utf8output -unattended -nodebuginfo -server -noclient -platform=Linux -serverplatform=Linux \
   -serverconfig=Development -build -cook -stage -pak -archive -archivedirectory=/work/Packaged -UbtArgs="-NoUBA"
 
-# Copy the result next to the Dockerfile, then build and push the image.
+# Copy the result next to the Dockerfile, then build the image (step 6 pushes it).
 docker run --rm -u root -v lyra-work:/work -v "$PWD/Packaged:/out" ghcr.io/epicgames/unreal-engine:dev-slim-5.8.4 cp -r /work/Packaged/LinuxServer /out/
-docker build --platform linux/amd64 --build-arg PROJECT=<Project> -t registry.edgegap.com/<registry project>/lyra:<YYYYMMDD-HHMM> .
-docker push registry.edgegap.com/<registry project>/lyra:<YYYYMMDD-HHMM>
+docker build --platform linux/amd64 --build-arg PROJECT=<Project> -t lyra:local .
 ```
 
 Keep the `lyra-ddc` and `lyra-zen` volumes between builds: UE 5.8 keeps cook results in Zen under `~/.config/Epic`.
 
-### 6. Edgegap
+### 6. Set up with the API
 
-1. [Create an app](https://app.edgegap.com/application-management/applications/list) and a version: the image above, port **7777 UDP** named `gameport`, 1.5 vCPU / 3 GB, your Container Registry credentials, and the variables `EOS_SERVER_CLIENT_ID` and `EOS_SERVER_CLIENT_SECRET` (secret).
-2. Set the app version in `matchmaker-config.json`, create the matchmaker in the dashboard (Matchmaker → Create), and copy its URL and token into `Config/UserEngine.ini`.
+`scripts/edgegap-setup.sh` (bash, needs `curl` and `jq`) or `scripts/edgegap-setup.ps1` (PowerShell) does the whole Edgegap side in one run with your [API token](https://app.edgegap.com/user-settings?tab=tokens):
+
+1. creates your Container Registry if needed and pushes the image with short-lived credentials, deleted right after the push;
+2. creates the app `lyra` and a version named after the UTC time (`YYYYMMDD-HHMM`): port **7777 UDP** named `gameport`, 1.5 vCPU / 3 GB, the Edgegap registry, and the server's EOS client (`EOS_SERVER_CLIENT_ID`, and `EOS_SERVER_CLIENT_SECRET` as a hidden variable);
+3. creates a free matchmaker from `matchmaker-config.json` with that version on every profile, starts it, and prints its URL and token.
+
+```bash
+export EDGEGAP_API_TOKEN="token <your API token>"
+export EOS_SERVER_CLIENT_ID="<Lyra Server client ID>" EOS_SERVER_CLIENT_SECRET="<Lyra Server client secret>"
+./scripts/edgegap-setup.sh --image lyra:local
+```
+
+```powershell
+$env:EDGEGAP_API_TOKEN = "token <your API token>"
+$env:EOS_SERVER_CLIENT_ID = "<Lyra Server client ID>"; $env:EOS_SERVER_CLIENT_SECRET = "<Lyra Server client secret>"
+./scripts/edgegap-setup.ps1 -Image lyra:local
+```
+
+Put the printed URL and token in `Config/UserEngine.ini` (step 4). Run the script again to reuse the matchmaker (named `lyra`, `--name` to change) and start it again: free matchmakers run 3 hours. `--only registry` pushes a new build without touching the matchmaker, `--delete` stops and deletes it.
+
+<details>
+<summary>The same calls with curl</summary>
+
+```bash
+API=https://api.edgegap.com; AUTH="authorization: $EDGEGAP_API_TOKEN"; TAG=$(date -u +%Y%m%d-%H%M)
+
+# Registry and short-lived push credentials (fields: id, username, secret).
+curl -s -X POST $API/v3/container-registry -H "$AUTH"                     # returns your registry project
+curl -s -X POST $API/v3/container-registry/short-lived-credentials -H "$AUTH" \
+  -H 'content-type: application/json' -d '{"label":"lyra-setup"}'
+printf '%s' "<secret>" | docker login registry.edgegap.com --username "<username>" --password-stdin
+docker tag lyra:local registry.edgegap.com/<registry project>/lyra:$TAG
+docker push registry.edgegap.com/<registry project>/lyra:$TAG
+curl -s -X DELETE $API/v3/container-registry/short-lived-credentials/<id> -H "$AUTH"
+
+# App and version.
+curl -s -X POST $API/v1/app -H "$AUTH" -H 'content-type: application/json' -d '{"name":"lyra","is_active":true}'
+curl -s -X POST $API/v1/app/lyra/version -H "$AUTH" -H 'content-type: application/json' -d '{
+  "name":"'$TAG'","is_active":true,"docker_repository":"registry.edgegap.com","registry_profile":"Edgegap",
+  "docker_image":"<registry project>/lyra","docker_tag":"'$TAG'","req_cpu":1536,"req_memory":3072,"max_duration":60,
+  "ports":[{"port":7777,"protocol":"UDP","to_check":true,"name":"gameport"}],
+  "envs":[{"key":"EOS_SERVER_CLIENT_ID","value":"<id>","is_hidden":false},{"key":"EOS_SERVER_CLIENT_SECRET","value":"<secret>","is_hidden":true}]}'
+
+# Matchmaker: matchmaker-config.json with the version on every profile, then start it and read its URL and token.
+CONFIG=$(jq --arg v "$TAG" 'del(.version)|.profiles|=map_values(.application.version=$v)' matchmaker-config.json)
+curl -s -X POST $API/v3/managed-services/matchmaking/instances -H "$AUTH" -H 'content-type: application/json' \
+  -d "$(jq -n --argjson c "$CONFIG" '{name:"lyra",config:$c,tier:"free",location:null,service_version:"3.3.3"}')"   # returns id
+curl -s -X POST $API/v3/managed-services/matchmaking/instances/<id>/start -H "$AUTH"
+curl -s $API/v3/managed-services/matchmaking/instances/<id>/access -H "$AUTH"   # url + token once it runs
+```
+
+</details>
+
+You can also do these steps in the [dashboard](https://app.edgegap.com): an app and version with the values above, then Matchmaker → Create with `matchmaker-config.json`.
 
 ### 7. Play
 
@@ -119,7 +171,7 @@ Start Lyra (`UnrealEditor.exe <Project>.uproject -game`), press a key to sign in
 | Key | Default | Meaning |
 |---|---|---|
 | `bEnableMatchmaking` | `False` (`True` in the config block) | Online hosting goes through Edgegap. Off: Lyra's listen server. |
-| `MatchmakerUrl`, `AuthToken` | | From the matchmaker page of the dashboard. Quote the URL. |
+| `MatchmakerUrl`, `AuthToken` | | Printed by `scripts/edgegap-setup` (setup step 6). Quote the URL. |
 | `DefaultProfile` | | Profile for playlists not listed in `PlaylistProfiles`. |
 | `PlaylistProfiles` | | `(Playlist="DA_Expanse_TDM",Profile="elimination")`: client and server use the same map. |
 | `bSendBeaconLatencies` | `True` | Must match the profile's `latencies` rule. |
@@ -141,7 +193,7 @@ Start Lyra (`UnrealEditor.exe <Project>.uproject -game`), press a key to sign in
 | clang `error: 'break' will never be executed` in CommonUser | Setup step 2.5. |
 | clang `CHAINED-SIGNAL 11` in the container | Build without UBA: `-UbtArgs="-NoUBA"`. |
 | `Failed reading oplog from Zen` with `-skipcook` | Cook results live in Zen: keep the `lyra-zen` volume. |
-| Deploy fails with *Unable to pull image* | Registry credentials missing on the app version. |
+| Deploy fails with *Unable to pull image* | The version doesn't use the Edgegap registry: create it with `scripts/edgegap-setup` (`registry_profile` `Edgegap`). |
 
 ## License
 
